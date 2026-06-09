@@ -1,0 +1,31 @@
+# ── Core ─────────────────────────────────────────────────────
+# Unpinned to let pip resolve compatible versions for Python 3.14
+python-dotenv
+pandas
+numpy
+pytz
+
+# ── Broker Bridge ─────────────────────────────────────────────
+# MetaTrader5 only works on Windows
+MetaTrader5
+
+# ── Technical Indicators ─────────────────────────────────────
+# pandas-ta requires numba which blocks Python 3.14 — using 'ta' instead
+# 'ta' provides the same RSI, EMA, MACD, Bollinger Bands, ATR
+ta
+
+# ── Machine Learning ─────────────────────────────────────────
+scikit-learn
+xgboost
+lightgbm
+joblib
+statsmodels
+
+# ── Feature Engineering ───────────────────────────────────────
+scipy
+
+# ── HTTP (notifications) ──────────────────────────────────────
+requests
+
+# ── Logging ──────────────────────────────────────────────────
+loguru

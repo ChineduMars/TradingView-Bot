@@ -1,0 +1,1064 @@
+//@version=6
+indicator(
+    title       = "Trading Framework — Full Indicator",
+    shorttitle  = "TF Indicator",
+    overlay     = true,
+    max_lines_count   = 500,
+    max_labels_count  = 500,
+    max_boxes_count   = 200,
+    max_bars_back     = 500
+)
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 1: ENUMS AND UDTs
+// ══════════════════════════════════════════════════════════════
+enum MarketState
+    TREND_BUY
+    TREND_SELL
+    CONSOLIDATION_INCLINED_BUY
+    CONSOLIDATION_INCLINED_SELL
+    CONSOLIDATION
+    UNDEFINED
+
+enum ChangeOfFlow
+    BULLISH
+    BEARISH
+    NONE
+
+enum TradeContext
+    TREND_CONTINUATION
+    PULLBACK_MONTHLY
+    PULLBACK_WEEKLY
+    PULLBACK_DAILY
+    FLOW_CHANGE
+    CONSOLIDATION_TRADE
+    UNDEFINED
+
+type TimeframeState
+    MarketState state = MarketState.UNDEFINED
+    ChangeOfFlow cof = ChangeOfFlow.NONE
+    bool cof_confirmed = false
+    bool liq_run = false
+    int liq_run_direction = 0
+    float liq_run_bar_high = na
+    float liq_run_bar_low = na
+    float consol_high = na
+    float consol_low = na
+    float last_high = na
+    float last_low = na
+    float r50 = na
+    float r618 = na
+    float r786 = na
+    bool fvg_bullish = false
+    float fvg_bull_high = na
+    float fvg_bull_low = na
+    bool fvg_bearish = false
+    float fvg_bear_high = na
+    float fvg_bear_low = na
+    bool live_liq_run = false
+    int live_liq_run_direction = 0
+    int cof_bar_index = na
+
+type TradeSignal
+    int    direction    = 0
+    string entry_model = ""
+    float  stop_loss   = na
+    float  limit_price = na
+    bool   is_limit    = false
+    float  tp_r        = 3.0
+    string reason      = ""
+    string bias_tf     = ""
+    string entry_tf    = ""
+    string trade_context = ""
+    float  confidence  = 0.80
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 2: USER INPUTS
+// ══════════════════════════════════════════════════════════════
+ui_alignment = input.string("D1 → H1", "Active Alignment", options = ["MN1 → D1", "W1 → H4", "D1 → H1", "H4 → M15", "H1 → M5"])
+ui_asset_class = input.string("Auto", "Asset Class", options = ["Auto", "Forex", "Metals", "Crypto", "Oil", "Indices"])
+ui_show_cs_table    = input.bool(true,  "Show CS V2 Table")
+ui_cs_table_pos     = input.string("Top Right", "CS Table Position", options=["Top Right","Top Left","Bottom Right","Bottom Left"])
+ui_show_cs_lines    = input.bool(false, "Show CS Score Histogram")
+ui_show_session_table  = input.bool(true, "Show Session Candles")
+ui_show_session_labels = input.bool(true, "Label C1/C2/C3/C4 on chart")
+ui_label_session_candles = input.bool(true, "Draw Session Candle Boxes")
+ui_show_state_labels  = input.bool(true,  "Show Market State Labels")
+ui_show_htf_state     = input.bool(true,  "Show HTF Bias State Bar")
+ui_colorcode_candles  = input.bool(false, "Color-code candles by state")
+ui_show_liq_levels    = input.bool(true,  "Show Liquidity Levels")
+ui_show_fvg           = input.bool(true,  "Show Fair Value Gaps")
+ui_show_retracements  = input.bool(true,  "Show 50/61.8/78.6% Lines")
+ui_show_consol_box    = input.bool(true,  "Show Consolidation Range Box")
+ui_show_signals       = input.bool(true,  "Show Entry Signal Markers")
+ui_show_liq_run_marks = input.bool(true,  "Show Liquidity Run Markers")
+ui_show_live_liq_run  = input.bool(true,  "Show Live Liq-Run")
+ui_show_cof_arrows    = input.bool(true,  "Show CoF Arrows")
+ui_focus_recent       = input.bool(true,  "Focus on Recent Drawings Only", group="Display")
+ui_recent_bars        = input.int(30,     "Recent Bars Range", minval=10, group="Display")
+ui_dst = input.bool(true, "DST Active (Mar–Nov, EDT = UTC-4)", tooltip="Uncheck during winter (Nov–Mar, EST = UTC-5)", group="Session Times")
+ui_bull_color    = input.color(color.new(color.green, 0),  "Bullish Colour")
+ui_bear_color    = input.color(color.new(color.red,   0),  "Bearish Colour")
+ui_consol_color  = input.color(color.new(color.gray,  60), "Consolidation Colour")
+ui_liq_run_color = input.color(color.new(color.orange, 0), "Liq-Run Colour")
+ui_cof_color     = input.color(color.new(color.purple, 0), "CoF Colour")
+ui_fvg_bull_color = input.color(color.new(color.green, 80), "Bullish FVG Fill")
+ui_fvg_bear_color = input.color(color.new(color.red,   80), "Bearish FVG Fill")
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 3: CONSTANTS & ALIGNMENT
+// ══════════════════════════════════════════════════════════════
+[ui_bias_tf, ui_entry_tf] = switch ui_alignment
+    "MN1 → D1" => ["M",   "D"]
+    "W1 → H4"  => ["W",   "240"]
+    "D1 → H1"  => ["D",   "60"]
+    "H4 → M15" => ["240", "15"]
+    "H1 → M5"  => ["60",  "5"]
+    => ["D", "60"]
+
+var string[] FOREX_CURRENCIES = array.from("EUR", "GBP", "AUD", "NZD", "USD", "CAD", "CHF", "JPY")
+var string[] FOREX_28_PAIRS = array.from(
+    "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY",
+    "EURGBP", "EURAUD", "EURNZD", "EURCAD", "EURCHF", "EURJPY",
+    "GBPAUD", "GBPNZD", "GBPCAD", "GBPCHF", "GBPJPY",
+    "AUDNZD", "AUDCAD", "AUDCHF", "AUDJPY",
+    "NZDCAD", "NZDCHF", "NZDJPY",
+    "CADCHF", "CADJPY", "CHFJPY"
+)
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 4: MARKET STATE ENGINE
+// ══════════════════════════════════════════════════════════════
+f_direction(MarketState state) =>
+    switch state
+        MarketState.TREND_BUY => 1
+        MarketState.CONSOLIDATION_INCLINED_BUY => 1
+        MarketState.TREND_SELL => -1
+        MarketState.CONSOLIDATION_INCLINED_SELL => -1
+        => 0
+
+f_is_consolidation(MarketState state) =>
+    state == MarketState.CONSOLIDATION or state == MarketState.CONSOLIDATION_INCLINED_BUY or state == MarketState.CONSOLIDATION_INCLINED_SELL
+
+f_analyse_bar(TimeframeState prev_s, float o0, float h0, float l0, float c0, float o1, float h1, float l1, float c1, float o2, float h2, float l2, float c2) =>
+    TimeframeState s = TimeframeState.new()
+    s.state := prev_s.state
+    s.consol_high := prev_s.consol_high
+    s.consol_low := prev_s.consol_low
+    s.last_high := h0
+    s.last_low := l0
+    
+    float active_res = na(prev_s.consol_high) ? h1 : prev_s.consol_high
+    float active_sup = na(prev_s.consol_low) ? l1 : prev_s.consol_low
+
+    if c0 > active_res
+        s.state := MarketState.TREND_BUY
+        s.consol_high := na
+        s.consol_low := na
+    else if c0 < active_sup
+        s.state := MarketState.TREND_SELL
+        s.consol_high := na
+        s.consol_low := na
+    else
+        if na(prev_s.consol_high)
+            if prev_s.state == MarketState.TREND_BUY
+                s.consol_high := math.max(h0, h1)
+                s.consol_low := l0
+            else
+                s.consol_high := h0
+                s.consol_low := math.min(l0, l1)
+        else
+            if h0 > prev_s.consol_high
+                s.consol_high := h0
+            if l0 < prev_s.consol_low
+                s.consol_low := l0
+                
+        if h0 < h1 and l0 > l1
+            s.state := MarketState.CONSOLIDATION
+        else if l0 > l1
+            s.state := MarketState.CONSOLIDATION_INCLINED_BUY
+        else if h0 < h1
+            s.state := MarketState.CONSOLIDATION_INCLINED_SELL
+        else
+            s.state := MarketState.CONSOLIDATION
+
+    bool is_bullish = s.state == MarketState.TREND_BUY or s.state == MarketState.CONSOLIDATION_INCLINED_BUY
+    bool is_bearish = s.state == MarketState.TREND_SELL or s.state == MarketState.CONSOLIDATION_INCLINED_SELL
+
+    if is_bearish and h0 > h1 and c0 < h1
+        s.liq_run := true
+        s.liq_run_direction := -1
+        s.liq_run_bar_high := h0
+        s.liq_run_bar_low := l0
+    else if is_bullish and l0 < l1 and c0 > l1
+        s.liq_run := true
+        s.liq_run_direction := 1
+        s.liq_run_bar_high := h0
+        s.liq_run_bar_low := l0
+    else
+        s.liq_run := false
+        s.liq_run_direction := 0
+        s.liq_run_bar_high := na
+        s.liq_run_bar_low := na
+        
+    if c0 > h1 and c1 < l2
+        s.cof := ChangeOfFlow.BULLISH
+        s.cof_confirmed := false
+        s.cof_bar_index := bar_index
+    else if c0 < l1 and c1 > h2
+        s.cof := ChangeOfFlow.BEARISH
+        s.cof_confirmed := false
+        s.cof_bar_index := bar_index
+    else
+        s.cof := prev_s.cof
+        s.cof_confirmed := prev_s.cof_confirmed
+        s.cof_bar_index := prev_s.cof_bar_index
+        
+    if prev_s.cof == ChangeOfFlow.BULLISH and c0 > h1
+        s.cof_confirmed := true
+    if prev_s.cof == ChangeOfFlow.BEARISH and c0 < l1
+        s.cof_confirmed := true
+
+    float rng = h1 - l1
+    if rng > 0
+        int dir = f_direction(prev_s.state)
+        s.r50 := dir == 1 ? h1 - rng * 0.5 : l1 + rng * 0.5
+        s.r618 := dir == 1 ? h1 - rng * 0.618 : l1 + rng * 0.618
+        s.r786 := dir == 1 ? h1 - rng * 0.786 : l1 + rng * 0.786
+
+    s.fvg_bullish := l0 > h2
+    if s.fvg_bullish
+        s.fvg_bull_high := l0
+        s.fvg_bull_low := h2
+    s.fvg_bearish := h0 < l2
+    if s.fvg_bearish
+        s.fvg_bear_high := l2
+        s.fvg_bear_low := h0
+    s
+
+f_update_live_liq_run(TimeframeState s, float current_high, float current_low) =>
+    TimeframeState out = TimeframeState.new(s.state, s.cof, s.cof_confirmed, s.liq_run, s.liq_run_direction, s.liq_run_bar_high, s.liq_run_bar_low, s.consol_high, s.consol_low, s.last_high, s.last_low, s.r50, s.r618, s.r786, s.fvg_bullish, s.fvg_bull_high, s.fvg_bull_low, s.fvg_bearish, s.fvg_bear_high, s.fvg_bear_low, s.live_liq_run, s.live_liq_run_direction, s.cof_bar_index)
+    if not na(s.last_high) and not na(s.last_low)
+        bool is_bullish = s.state == MarketState.TREND_BUY or s.state == MarketState.CONSOLIDATION_INCLINED_BUY
+        bool is_bearish = s.state == MarketState.TREND_SELL or s.state == MarketState.CONSOLIDATION_INCLINED_SELL
+        if is_bearish and current_high > s.last_high
+            out.live_liq_run := true
+            out.live_liq_run_direction := -1
+        else if is_bullish and current_low < s.last_low
+            out.live_liq_run := true
+            out.live_liq_run_direction := 1
+        else
+            out.live_liq_run := false
+            out.live_liq_run_direction := 0
+    out
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 5: CS V2 ENGINE
+// ══════════════════════════════════════════════════════════════
+f_is_forex(string sym) =>
+    ui_asset_class == "Forex" or (ui_asset_class == "Auto" and str.length(sym) == 6)
+
+
+f_pip_size(string sym) =>
+    string sym_u = str.upper(sym)
+    if str.contains(sym_u, "JPY")
+        0.01
+    else if str.contains(sym_u, "BTC") or str.contains(sym_u, "ETH") or str.contains(sym_u, "SOL") or str.contains(sym_u, "BNB") or str.contains(sym_u, "US500") or str.contains(sym_u, "US30") or str.contains(sym_u, "UK100") or str.contains(sym_u, "GER40")
+        1.0
+    else
+        0.0001
+
+f_classify_pair_candle(float curr_o, float curr_h, float curr_l, float curr_c, float prev_h, float prev_l, float consol_h, float consol_l, float pip_size) =>
+    float base_score  = 0.0
+    float quote_score = 0.0
+    if curr_c > prev_h
+        base_score  := 2.0
+        quote_score := -2.0
+    else if curr_c < prev_l
+        base_score  := -2.0
+        quote_score := 2.0
+    else
+        bool is_hh_hl = curr_h > prev_h and curr_l > prev_l
+        bool is_ll_lh = curr_l < prev_l and curr_h < prev_h
+        bool tight = false
+        bool at_extreme = false
+        if not na(consol_h) and not na(consol_l)
+            float rng_pips = (consol_h - consol_l) / pip_size
+            if rng_pips < 70.0
+                tight := true
+            if curr_h >= consol_h or curr_l <= consol_l
+                at_extreme := true
+        if tight or at_extreme
+            base_score  := 0.0
+            quote_score := 0.0
+        else if is_hh_hl
+            base_score  := 1.0
+            quote_score := 0.0
+        else if is_ll_lh
+            base_score  := 0.0
+            quote_score := 1.0
+        else
+            bool bull_liq = curr_l < prev_l and curr_c > prev_l
+            bool bear_liq = curr_h > prev_h and curr_c < prev_h
+            if bull_liq or bear_liq
+                if curr_c > curr_o
+                    base_score  := 1.0
+                    quote_score := 0.0
+                else if curr_c < curr_o
+                    base_score  := 0.0
+                    quote_score := 1.0
+            else if curr_c > curr_o
+                base_score  := 0.5
+                quote_score := 0.0
+            else if curr_c < curr_o
+                base_score  := 0.0
+                quote_score := 0.5
+    [base_score, quote_score]
+
+f_fetch_pair_scores(string pair, string tf) =>
+    [curr_o, curr_h, curr_l, curr_c, prev_h, prev_l] = request.security(pair, tf, [open, high, low, close, high[1], low[1]], barmerge.gaps_off, barmerge.lookahead_off)
+    float pip = f_pip_size(pair)
+    [b_score, q_score] = f_classify_pair_candle(curr_o, curr_h, curr_l, curr_c, prev_h, prev_l, na, na, pip)
+    [b_score, q_score]
+
+f_compute_cs_scores(string tf, string[] pairs) =>
+    float[] scores = array.new_float(8, 0.0)
+    int[] counts = array.new_int(8, 0)
+    for i = 0 to array.size(pairs) - 1
+        string p = array.get(pairs, i)
+        [b_s, q_s] = f_fetch_pair_scores(p, tf)
+        string base = str.substring(p, 0, 3)
+        string quote = str.substring(p, 3, 6)
+        int b_idx = array.indexof(FOREX_CURRENCIES, base)
+        int q_idx = array.indexof(FOREX_CURRENCIES, quote)
+        if b_idx >= 0
+            array.set(scores, b_idx, array.get(scores, b_idx) + b_s)
+            array.set(counts, b_idx, array.get(counts, b_idx) + 1)
+        if q_idx >= 0
+            array.set(scores, q_idx, array.get(scores, q_idx) + q_s)
+            array.set(counts, q_idx, array.get(counts, q_idx) + 1)
+    for i = 0 to 7
+        int c = array.get(counts, i)
+        if c > 0
+            array.set(scores, i, array.get(scores, i) / c)
+    scores
+
+float[] d1_cs_scores  = f_compute_cs_scores("D", FOREX_28_PAIRS)
+
+// H4 uses exactly 7 calls to get a reasonably accurate 4H bias
+var string[] H4_MAJOR_PAIRS = array.from("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY")
+float[] h4_cs_scores  = f_compute_cs_scores("240", H4_MAJOR_PAIRS)
+
+// HTF variables for Market State Engine
+string chart_base  = str.substring(syminfo.ticker, 0, 3)
+string chart_quote = str.substring(syminfo.ticker, 3, 6)
+float chart_pip    = f_pip_size(syminfo.ticker)
+
+
+f_is_tradeable(string sym, string bias_tf) =>
+    if not f_is_forex(sym)
+        true
+    else
+        string base = str.substring(sym, 0, 3)
+        string quote = str.substring(sym, 3, 6)
+        int b_idx = array.indexof(FOREX_CURRENCIES, base)
+        int q_idx = array.indexof(FOREX_CURRENCIES, quote)
+        if b_idx < 0 or q_idx < 0
+            true
+        else
+            float b_d1 = array.get(d1_cs_scores, b_idx)
+            float q_d1 = array.get(d1_cs_scores, q_idx)
+            float diff_d1 = math.abs(b_d1 - q_d1)
+            bool d1_ok = diff_d1 >= 1.3
+            if bias_tf == "240"
+                float b_h4 = array.get(h4_cs_scores, b_idx)
+                float q_h4 = array.get(h4_cs_scores, q_idx)
+                bool h4_ok = (b_d1 >= 1.0 and b_h4 >= 0.5) or (b_d1 <= -0.5 and b_h4 <= -0.5)
+                bool h4_ok_q = (q_d1 >= 1.0 and q_h4 >= 0.5) or (q_d1 <= -0.5 and q_h4 <= -0.5)
+                d1_ok and h4_ok and h4_ok_q
+            else
+                d1_ok
+
+f_get_avgs_for_tf(string tf) =>
+    tf == "240" ? h4_cs_scores : d1_cs_scores
+
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 6: SESSION ENGINE
+// ══════════════════════════════════════════════════════════════
+var int[] session_dirs = array.new_int(6, 0)
+var float[] session_highs = array.new_float(6, na)
+var float[] session_lows = array.new_float(6, na)
+
+int C1_UTC = ui_dst ? 21 : 22
+int C2_UTC = ui_dst ?  1 :  2
+int C3_UTC = ui_dst ?  5 :  6
+int C4_UTC = ui_dst ?  9 : 10
+int C5_UTC = ui_dst ? 13 : 14
+int C6_UTC = ui_dst ? 17 : 18
+
+f_get_session_index(int h) =>
+    int idx = -1
+    if h == C1_UTC
+        idx := 0
+    else if h == C2_UTC
+        idx := 1
+    else if h == C3_UTC
+        idx := 2
+    else if h == C4_UTC
+        idx := 3
+    else if h == C5_UTC
+        idx := 4
+    else if h == C6_UTC
+        idx := 5
+    idx
+
+f_update_session_candles(int t, float o, float h, float l, float c) =>
+    int hr = hour(t, "UTC")
+    int idx = f_get_session_index(hr)
+    if idx >= 0
+        array.set(session_dirs, idx, c > o ? 1 : (c < o ? -1 : 0))
+        array.set(session_highs, idx, h)
+        array.set(session_lows, idx, l)
+
+f_check_liq_run_failure() =>
+    int c1_d = array.get(session_dirs, 0)
+    int c2_d = array.get(session_dirs, 1)
+    int c3_d = array.get(session_dirs, 2)
+    float c2_h = array.get(session_highs, 1)
+    float c2_l = array.get(session_lows, 1)
+    float c3_h = array.get(session_highs, 2)
+    float c3_l = array.get(session_lows, 2)
+    if c1_d == 1 and c2_d == 1 and c3_d == -1 and c3_l > c2_l
+        1
+    else if c1_d == -1 and c2_d == -1 and c3_d == 1 and c3_h < c2_h
+        -1
+    else
+        0
+
+f_c3_ran_c2_liquidity(int dir) =>
+    float c2_h = array.get(session_highs, 1)
+    float c2_l = array.get(session_lows, 1)
+    float c3_h = array.get(session_highs, 2)
+    float c3_l = array.get(session_lows, 2)
+    if dir == 1
+        c3_l < c2_l
+    else if dir == -1
+        c3_h > c2_h
+    else
+        false
+
+f_asia_consolidating() => array.get(session_dirs, 0) == 0 and array.get(session_dirs, 1) == 0 and array.get(session_dirs, 2) == 0
+f_m5_time_gate_passed() => hour(time, "UTC") >= (ui_dst ? 8 : 9)
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 7: ENTRY MODELS
+// ══════════════════════════════════════════════════════════════
+f_htf_liq_override(string bias_tf, TimeframeState mn1_s, TimeframeState w1_s, TimeframeState d1_s, TimeframeState h4_s, TimeframeState h1_s) =>
+    bool blocked = false
+    switch bias_tf
+        "60" => 
+            if h4_s.liq_run or d1_s.liq_run or w1_s.liq_run or mn1_s.liq_run
+                blocked := true
+        "240" => 
+            if d1_s.liq_run or w1_s.liq_run or mn1_s.liq_run
+                blocked := true
+        "D" => 
+            if w1_s.liq_run or mn1_s.liq_run
+                blocked := true
+        "W" => 
+            if mn1_s.liq_run
+                blocked := true
+    blocked
+
+f_check_h4_alignment(string bias_tf, TimeframeState htf_s, TimeframeState h4_s) =>
+    if bias_tf == "60" or bias_tf == "15"
+        f_direction(htf_s.state) == f_direction(h4_s.state)
+    else
+        true
+
+f_model1a(TimeframeState etf_s, int dir, float current_close) =>
+    TradeSignal sig = TradeSignal.new()
+    if f_is_consolidation(etf_s.state)
+        if dir == 1 and not na(etf_s.consol_high) and current_close > etf_s.consol_high
+            sig.direction := 1
+            sig.entry_model := "M1-A"
+            sig.stop_loss := nz(etf_s.consol_low, current_close * 0.999)
+            sig.reason := "Entry TF consol breakout ABOVE boundary (BUY)"
+        else if dir == -1 and not na(etf_s.consol_low) and current_close < etf_s.consol_low
+            sig.direction := -1
+            sig.entry_model := "M1-A"
+            sig.stop_loss := nz(etf_s.consol_high, current_close * 1.001)
+            sig.reason := "Entry TF consol breakout BELOW boundary (SELL)"
+    sig
+
+f_model1b(TimeframeState etf_s, int dir, float current_close) =>
+    TradeSignal sig = TradeSignal.new()
+    bool cof_match = (dir == 1 and etf_s.cof == ChangeOfFlow.BULLISH and etf_s.cof_confirmed) or (dir == -1 and etf_s.cof == ChangeOfFlow.BEARISH and etf_s.cof_confirmed)
+    if cof_match
+        if dir == 1
+            sig.direction := 1
+            sig.entry_model := "M1-B"
+            sig.stop_loss := nz(etf_s.last_low, current_close * 0.999)
+            sig.reason := "Entry TF confirmed bullish CoF (BUY)"
+        else
+            sig.direction := -1
+            sig.entry_model := "M1-B"
+            sig.stop_loss := nz(etf_s.last_high, current_close * 1.001)
+            sig.reason := "Entry TF confirmed bearish CoF (SELL)"
+    sig
+
+f_model2(TimeframeState htf_s, bool called_from_bias_close, float current_close) =>
+    TradeSignal sig = TradeSignal.new()
+    if htf_s.liq_run
+        int dir = htf_s.liq_run_direction
+        float b_h = htf_s.liq_run_bar_high
+        float b_l = htf_s.liq_run_bar_low
+        float rng = b_h - b_l
+        if rng > 0
+            float l618 = dir == 1 ? b_h - rng * 0.618 : b_l + rng * 0.618
+            bool already = dir == 1 ? current_close <= l618 : current_close >= l618
+            if already
+                sig.direction := dir
+                sig.entry_model := "M2-B"
+                sig.is_limit := false
+                sig.stop_loss := dir == 1 ? b_l : b_h
+            else
+                sig.direction := dir
+                sig.entry_model := "M2-A"
+                sig.is_limit := true
+                sig.limit_price := l618
+                sig.stop_loss := dir == 1 ? b_l : b_h
+    sig
+
+f_model3(int htf_direction) =>
+    TradeSignal sig = TradeSignal.new()
+    int m3_dir = f_check_liq_run_failure()
+    if m3_dir != 0 and m3_dir == htf_direction
+        sig.direction := m3_dir
+        sig.entry_model := "M3"
+        sig.stop_loss := m3_dir == 1 ? array.get(session_lows, 2) : array.get(session_highs, 2)
+        sig.is_limit := false
+    sig
+
+f_model4(int htf_dir, TimeframeState etf_s, float current_close) =>
+    TradeSignal sig = TradeSignal.new()
+    if f_c3_ran_c2_liquidity(htf_dir)
+        TradeSignal m1a = f_model1a(etf_s, htf_dir, current_close)
+        if m1a.direction != 0
+            m1a.entry_model := "M4"
+            sig := m1a
+        else
+            TradeSignal m1b = f_model1b(etf_s, htf_dir, current_close)
+            if m1b.direction != 0
+                m1b.entry_model := "M4"
+                sig := m1b
+    sig
+
+f_model5(int htf_dir, TimeframeState htf_s, TimeframeState etf_s, float current_close) =>
+    TradeSignal sig = TradeSignal.new()
+    if f_is_consolidation(htf_s.state) and f_asia_consolidating() and f_m5_time_gate_passed()
+        float consol_h = htf_s.consol_high
+        float consol_l = htf_s.consol_low
+        if not na(consol_h) and not na(consol_l)
+            if htf_dir == 1 and current_close <= consol_l + (consol_h - consol_l) * 0.3
+                TradeSignal m1a = f_model1a(etf_s, 1, current_close)
+                if m1a.direction != 0
+                    m1a.entry_model := "M5"
+                    sig := m1a
+                else
+                    TradeSignal m1b = f_model1b(etf_s, 1, current_close)
+                    if m1b.direction != 0
+                        m1b.entry_model := "M5"
+                        sig := m1b
+            else if htf_dir == -1 and current_close >= consol_h - (consol_h - consol_l) * 0.3
+                TradeSignal m1a = f_model1a(etf_s, -1, current_close)
+                if m1a.direction != 0
+                    m1a.entry_model := "M5"
+                    sig := m1a
+                else
+                    TradeSignal m1b = f_model1b(etf_s, -1, current_close)
+                    if m1b.direction != 0
+                        m1b.entry_model := "M5"
+                        sig := m1b
+    sig
+
+f_argmax(float[] arr) =>
+    int idx = 0
+    float m = array.get(arr, 0)
+    for i = 1 to array.size(arr) - 1
+        if array.get(arr, i) > m
+            m := array.get(arr, i)
+            idx := i
+    idx
+
+f_argmin(float[] arr) =>
+    int idx = 0
+    float m = array.get(arr, 0)
+    for i = 1 to array.size(arr) - 1
+        if array.get(arr, i) < m
+            m := array.get(arr, i)
+            idx := i
+    idx
+
+f_model6(float[] cs_avgs, string chart_sym, int htf_dir, TimeframeState etf_s, float current_close) =>
+    TradeSignal sig = TradeSignal.new()
+    if f_is_forex(chart_sym) and array.size(cs_avgs) == 8
+        int s_idx = f_argmax(cs_avgs)
+        int w_idx = f_argmin(cs_avgs)
+        string strong = array.get(FOREX_CURRENCIES, s_idx)
+        string weak = array.get(FOREX_CURRENCIES, w_idx)
+        if array.get(cs_avgs, s_idx) - array.get(cs_avgs, w_idx) >= 2.0
+            string base = str.substring(chart_sym, 0, 3)
+            string quote = str.substring(chart_sym, 3, 6)
+            if base == strong or base == weak or quote == strong or quote == weak
+                int m6_dir = 0
+                if base == strong and quote == weak
+                    m6_dir := 1
+                else if base == weak and quote == strong
+                    m6_dir := -1
+                if m6_dir != 0 and m6_dir == htf_dir
+                    TradeSignal m1b = f_model1b(etf_s, m6_dir, current_close)
+                    if m1b.direction != 0
+                        m1b.entry_model := "M6"
+                        sig := m1b
+                    else
+                        TradeSignal m1a = f_model1a(etf_s, m6_dir, current_close)
+                        if m1a.direction != 0
+                            m1a.entry_model := "M6"
+                            sig := m1a
+    sig
+
+f_model7(TimeframeState htf_s, TimeframeState etf_s, int htf_dir, float current_close) =>
+    TradeSignal sig = TradeSignal.new()
+    bool retracement_met = false
+    if not na(htf_s.r618)
+        if htf_dir == 1
+            retracement_met := current_close <= htf_s.r618
+        else if htf_dir == -1
+            retracement_met := current_close >= htf_s.r618
+    if retracement_met
+        TradeSignal m1a = f_model1a(etf_s, htf_dir, current_close)
+        if m1a.direction != 0
+            m1a.entry_model := "M7"
+            m1a.tp_r := 2.0
+            sig := m1a
+        else
+            TradeSignal m1b = f_model1b(etf_s, htf_dir, current_close)
+            if m1b.direction != 0
+                m1b.entry_model := "M7"
+                m1b.tp_r := 2.0
+                sig := m1b
+    sig
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 8: PULLBACK CLASSIFIER
+// ══════════════════════════════════════════════════════════════
+f_key_level_intact(TimeframeState htf_s, float current_close, int htf_dir, string bias_tf) =>
+    if na(htf_s.last_high) or na(htf_s.last_low)
+        true
+    else
+        float bar_rng = htf_s.last_high - htf_s.last_low
+        if bar_rng <= 0.0
+            true
+        else
+            float l786 = htf_dir == 1 ? htf_s.last_high - bar_rng * 0.786 : htf_s.last_low + bar_rng * 0.786
+            htf_dir == 1 ? current_close > l786 : current_close < l786
+
+f_flow_changed(TimeframeState htf_s, float current_close, int htf_dir, string bias_tf) =>
+    if na(htf_s.last_high) or na(htf_s.last_low)
+        false
+    else
+        float key_level = htf_dir == 1 ? htf_s.last_low : htf_s.last_high
+        bool c1_beyond = htf_dir == 1 ? close[0] < key_level : close[0] > key_level
+        bool c2_beyond = htf_dir == 1 ? close[1] < key_level : close[1] > key_level
+        c1_beyond and c2_beyond
+
+f_classify_trade_context(string bias_tf, TimeframeState htf_s, TimeframeState mn1_s, TimeframeState w1_s, TimeframeState d1_s, TimeframeState h4_s, TimeframeState h1_s, float current_close) =>
+    int bias_dir = f_direction(htf_s.state)
+    if bias_dir == 0
+        if htf_s.state == MarketState.CONSOLIDATION_INCLINED_BUY or htf_s.state == MarketState.CONSOLIDATION_INCLINED_SELL
+            TradeContext.CONSOLIDATION_TRADE
+        else
+            TradeContext.UNDEFINED
+    else
+        TradeContext result = TradeContext.TREND_CONTINUATION
+        if bias_tf != "M"
+            int mn1_dir = f_direction(mn1_s.state)
+            if mn1_dir != 0 and mn1_dir != bias_dir
+                if f_key_level_intact(mn1_s, current_close, mn1_dir, bias_tf)
+                    result := TradeContext.PULLBACK_MONTHLY
+                else if f_flow_changed(mn1_s, current_close, mn1_dir, bias_tf)
+                    result := TradeContext.FLOW_CHANGE
+        if result == TradeContext.TREND_CONTINUATION and bias_tf != "M" and bias_tf != "W"
+            int w1_dir = f_direction(w1_s.state)
+            if w1_dir != 0 and w1_dir != bias_dir
+                if f_key_level_intact(w1_s, current_close, w1_dir, bias_tf)
+                    result := TradeContext.PULLBACK_WEEKLY
+                else if f_flow_changed(w1_s, current_close, w1_dir, bias_tf)
+                    result := TradeContext.FLOW_CHANGE
+        if result == TradeContext.TREND_CONTINUATION and (bias_tf == "240" or bias_tf == "60")
+            int d1_dir = f_direction(d1_s.state)
+            if d1_dir != 0 and d1_dir != bias_dir
+                if f_key_level_intact(d1_s, current_close, d1_dir, bias_tf)
+                    result := TradeContext.PULLBACK_DAILY
+                else if f_flow_changed(d1_s, current_close, d1_dir, bias_tf)
+                    result := TradeContext.FLOW_CHANGE
+        if bias_tf == "60"
+            int h4_dir = f_direction(h4_s.state)
+            if h4_dir != 0 and h4_dir != bias_dir
+                result := TradeContext.UNDEFINED
+        else if bias_tf == "15"
+            int h1_dir = f_direction(h1_s.state)
+            if h1_dir != 0 and h1_dir != bias_dir
+                result := TradeContext.UNDEFINED
+        result
+
+f_get_tp_r(TradeContext ctx) =>
+    switch ctx
+        TradeContext.TREND_CONTINUATION  => 3.5
+        TradeContext.PULLBACK_MONTHLY    => 3.0
+        TradeContext.PULLBACK_WEEKLY     => 3.0
+        TradeContext.PULLBACK_DAILY      => 2.0
+        TradeContext.FLOW_CHANGE         => 2.0
+        TradeContext.CONSOLIDATION_TRADE => 0.0
+        => 3.0
+
+f_pullback_liq_zone_block(int sig_dir, float current_close, TradeContext ctx, TimeframeState mn1_s, TimeframeState w1_s, TimeframeState d1_s) =>
+    bool is_pullback = ctx == TradeContext.PULLBACK_MONTHLY or ctx == TradeContext.PULLBACK_WEEKLY or ctx == TradeContext.PULLBACK_DAILY
+    bool blocked = false
+    if is_pullback
+        if not na(d1_s.last_high) and not na(d1_s.last_low)
+            float rng = d1_s.last_high - d1_s.last_low
+            float l786_from_high = d1_s.last_high - rng * 0.786
+            float l786_from_low = d1_s.last_low + rng * 0.786
+            if sig_dir == -1 and current_close <= l786_from_high
+                blocked := true
+            if sig_dir == 1 and current_close >= l786_from_low
+                blocked := true
+        if not blocked and not na(w1_s.last_high) and not na(w1_s.last_low)
+            float rng = w1_s.last_high - w1_s.last_low
+            float l786_high = w1_s.last_high - rng * 0.786
+            float l786_low = w1_s.last_low + rng * 0.786
+            if sig_dir == -1 and current_close <= l786_high
+                blocked := true
+            if sig_dir == 1  and current_close >= l786_low
+                blocked := true
+    blocked
+
+f_daily_pullback_h4_confirmed(TradeContext ctx, int sig_dir, TimeframeState h4_s) =>
+    if ctx != TradeContext.PULLBACK_DAILY
+        true
+    else
+        f_direction(h4_s.state) == sig_dir
+
+f_pre_entry_check(TradeSignal sig, TradeContext ctx, TimeframeState h4_state, TimeframeState mn1_state, TimeframeState w1_state, TimeframeState d1_state) =>
+    if ctx == TradeContext.UNDEFINED
+        false
+    else if not f_daily_pullback_h4_confirmed(ctx, sig.direction, h4_state)
+        false
+    else if f_pullback_liq_zone_block(sig.direction, close, ctx, mn1_state, w1_state, d1_state)
+        false
+    else
+        true
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 9: DATA FETCHING
+// ══════════════════════════════════════════════════════════════
+[mn1_h0, mn1_l0, mn1_c0, mn1_o0, mn1_h1, mn1_l1, mn1_c1, mn1_o1, mn1_h2, mn1_l2, mn1_c2, mn1_o2] = request.security(syminfo.tickerid, "M", [high, low, close, open, high[1], low[1], close[1], open[1], high[2], low[2], close[2], open[2]], barmerge.gaps_off, barmerge.lookahead_off)
+[w1_h0, w1_l0, w1_c0, w1_o0, w1_h1, w1_l1, w1_c1, w1_o1, w1_h2, w1_l2, w1_c2, w1_o2] = request.security(syminfo.tickerid, "W", [high, low, close, open, high[1], low[1], close[1], open[1], high[2], low[2], close[2], open[2]], barmerge.gaps_off, barmerge.lookahead_off)
+[d1_h0, d1_l0, d1_c0, d1_o0, d1_h1, d1_l1, d1_c1, d1_o1, d1_h2, d1_l2, d1_c2, d1_o2] = request.security(syminfo.tickerid, "D", [high, low, close, open, high[1], low[1], close[1], open[1], high[2], low[2], close[2], open[2]], barmerge.gaps_off, barmerge.lookahead_off)
+[h4_t0, h4_h0, h4_l0, h4_c0, h4_o0, h4_h1, h4_l1, h4_c1, h4_o1, h4_h2, h4_l2, h4_c2, h4_o2] = request.security(syminfo.tickerid, "240", [time, high, low, close, open, high[1], low[1], close[1], open[1], high[2], low[2], close[2], open[2]], barmerge.gaps_off, barmerge.lookahead_off)
+[h1_h0, h1_l0, h1_c0, h1_o0, h1_h1, h1_l1, h1_c1, h1_o1, h1_h2, h1_l2, h1_c2, h1_o2] = request.security(syminfo.tickerid, "60", [high, low, close, open, high[1], low[1], close[1], open[1], high[2], low[2], close[2], open[2]], barmerge.gaps_off, barmerge.lookahead_off)
+
+// No single-pair CS score classification anymore.
+// All accurate CS scores are fetched in Section 5 via f_compute_cs_scores.
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 10: MAIN LOGIC
+// ══════════════════════════════════════════════════════════════
+var TimeframeState mn1_state = TimeframeState.new()
+var TimeframeState w1_state = TimeframeState.new()
+var TimeframeState d1_state = TimeframeState.new()
+var TimeframeState h4_state = TimeframeState.new()
+var TimeframeState h1_state = TimeframeState.new()
+var TimeframeState etf_state = TimeframeState.new()
+
+var bool m1_window_active = false
+var int m1_window_counter = 0
+
+if barstate.isconfirmed
+    mn1_state := f_analyse_bar(mn1_state, mn1_o0, mn1_h0, mn1_l0, mn1_c0, mn1_o1, mn1_h1, mn1_l1, mn1_c1, mn1_o2, mn1_h2, mn1_l2, mn1_c2)
+    w1_state  := f_analyse_bar(w1_state,  w1_o0, w1_h0, w1_l0, w1_c0, w1_o1, w1_h1, w1_l1, w1_c1, w1_o2, w1_h2, w1_l2, w1_c2)
+    d1_state  := f_analyse_bar(d1_state,  d1_o0, d1_h0, d1_l0, d1_c0, d1_o1, d1_h1, d1_l1, d1_c1, d1_o2, d1_h2, d1_l2, d1_c2)
+    h4_state  := f_analyse_bar(h4_state,  h4_o0, h4_h0, h4_l0, h4_c0, h4_o1, h4_h1, h4_l1, h4_c1, h4_o2, h4_h2, h4_l2, h4_c2)
+    h1_state  := f_analyse_bar(h1_state,  h1_o0, h1_h0, h1_l0, h1_c0, h1_o1, h1_h1, h1_l1, h1_c1, h1_o2, h1_h2, h1_l2, h1_c2)
+    etf_state := f_analyse_bar(etf_state, open, high, low, close, open[1], high[1], low[1], close[1], open[2], high[2], low[2], close[2])
+
+    bool new_h4 = ta.change(time("240")) != 0
+    if new_h4
+        f_update_session_candles(h4_t0, h4_o0, h4_h0, h4_l0, h4_c0)
+
+TimeframeState htf_s = switch ui_bias_tf
+    "M"   => mn1_state
+    "W"   => w1_state
+    "D"   => d1_state
+    "240" => h4_state
+    "60"  => h1_state
+    => d1_state
+
+bool new_htf_bar = ta.change(time(ui_bias_tf)) != 0
+bool htf_liq_run_detected = htf_s.liq_run and barstate.isconfirmed
+if htf_liq_run_detected
+    m1_window_active := true
+    m1_window_counter := 0
+if new_htf_bar and m1_window_active and barstate.isconfirmed
+    m1_window_counter += 1
+    if m1_window_counter >= 2
+        m1_window_active := false
+        m1_window_counter := 0
+
+TradeSignal signal = TradeSignal.new()
+TradeContext trade_ctx = TradeContext.UNDEFINED
+
+if barstate.isconfirmed
+    int htf_dir = f_direction(htf_s.state)
+    bool gate_cs = f_is_tradeable(syminfo.ticker, ui_bias_tf)
+    bool gate_htf_liq = not f_htf_liq_override(ui_bias_tf, mn1_state, w1_state, d1_state, h4_state, h1_state)
+    bool gate_h4_align = f_check_h4_alignment(ui_bias_tf, htf_s, h4_state)
+    
+    if htf_dir != 0 and gate_cs and gate_htf_liq and gate_h4_align
+        bool is_h4_m15 = ui_bias_tf == "240" and ui_entry_tf == "15"
+        bool is_d1_h1  = ui_bias_tf == "D"   and ui_entry_tf == "60"
+        bool is_w1_h4  = ui_bias_tf == "W"   and ui_entry_tf == "240"
+
+        if m1_window_active
+            TradeSignal m1a = f_model1a(etf_state, htf_dir, close)
+            if m1a.direction != 0
+                signal := m1a
+            else
+                TradeSignal m1b = f_model1b(etf_state, htf_dir, close)
+                if m1b.direction != 0
+                    signal := m1b
+
+        if signal.direction == 0
+            TradeSignal m2 = f_model2(htf_s, new_htf_bar, close)
+            if m2.direction != 0
+                signal := m2
+
+        if signal.direction == 0 and is_h4_m15
+            TradeSignal m4 = f_model4(htf_dir, etf_state, close)
+            if m4.direction != 0
+                signal := m4
+
+        if signal.direction == 0 and is_h4_m15
+            TradeSignal m5 = f_model5(htf_dir, htf_s, etf_state, close)
+            if m5.direction != 0
+                signal := m5
+
+        if signal.direction == 0 and is_d1_h1 and new_htf_bar
+            TradeSignal m3 = f_model3(htf_dir)
+            if m3.direction != 0
+                signal := m3
+
+        if signal.direction == 0 and (is_d1_h1 or is_w1_h4)
+            TradeSignal m6 = f_model6(f_get_avgs_for_tf(ui_bias_tf), syminfo.ticker, htf_dir, etf_state, close)
+            if m6.direction != 0
+                signal := m6
+
+        if signal.direction == 0
+            TradeSignal m7 = f_model7(htf_s, etf_state, htf_dir, close)
+            if m7.direction != 0
+                signal := m7
+
+    trade_ctx := f_classify_trade_context(ui_bias_tf, htf_s, mn1_state, w1_state, d1_state, h4_state, h1_state, close)
+    signal.tp_r := signal.entry_model == "M7" ? 2.0 : f_get_tp_r(trade_ctx)
+    signal.trade_context := str.tostring(trade_ctx)
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 11: VISUAL OVERLAYS
+// ══════════════════════════════════════════════════════════════
+color bar_color = switch etf_state.state
+    MarketState.TREND_BUY                   => color.new(ui_bull_color, 20)
+    MarketState.TREND_SELL                  => color.new(ui_bear_color, 20)
+    MarketState.CONSOLIDATION_INCLINED_BUY  => color.new(ui_bull_color, 60)
+    MarketState.CONSOLIDATION_INCLINED_SELL => color.new(ui_bear_color, 60)
+    => color.new(ui_consol_color, 60)
+barcolor(ui_colorcode_candles ? bar_color : na)
+
+bool is_recent = not ui_focus_recent or (last_bar_index - bar_index <= ui_recent_bars)
+
+int chart_secs = timeframe.in_seconds(timeframe.period)
+bool show_htf_markings = chart_secs <= timeframe.in_seconds(ui_bias_tf)
+bool show_w1_levels    = chart_secs <= timeframe.in_seconds("W")
+bool show_d1_levels    = chart_secs <= timeframe.in_seconds("D")
+bool show_h4_levels    = chart_secs <= timeframe.in_seconds("240")
+
+var line consol_h_line = na
+var line consol_l_line = na
+var label consol_h_lbl = na
+var label consol_l_lbl = na
+if ui_show_consol_box and (is_recent or barstate.islast)
+    if f_is_consolidation(etf_state.state) and not na(etf_state.consol_high) and not na(etf_state.consol_low)
+        if na(consol_h_line)
+            consol_h_line := line.new(bar_index[1], etf_state.consol_high, bar_index, etf_state.consol_high, color=ui_consol_color, style=line.style_solid)
+            consol_l_line := line.new(bar_index[1], etf_state.consol_low, bar_index, etf_state.consol_low, color=ui_consol_color, style=line.style_solid)
+            consol_h_lbl := label.new(bar_index, etf_state.consol_high, "Consolidation High", color=color.new(color.white, 100), textcolor=ui_consol_color, style=label.style_label_down, size=size.small)
+            consol_l_lbl := label.new(bar_index, etf_state.consol_low, "Consolidation Low", color=color.new(color.white, 100), textcolor=ui_consol_color, style=label.style_label_up, size=size.small)
+        else
+            line.set_x2(consol_h_line, bar_index)
+            line.set_y1(consol_h_line, etf_state.consol_high)
+            line.set_y2(consol_h_line, etf_state.consol_high)
+            line.set_x2(consol_l_line, bar_index)
+            line.set_y1(consol_l_line, etf_state.consol_low)
+            line.set_y2(consol_l_line, etf_state.consol_low)
+            label.set_x(consol_h_lbl, bar_index)
+            label.set_y(consol_h_lbl, etf_state.consol_high)
+            label.set_x(consol_l_lbl, bar_index)
+            label.set_y(consol_l_lbl, etf_state.consol_low)
+    else
+        consol_h_line := na
+        consol_l_line := na
+        consol_h_lbl := na
+        consol_l_lbl := na
+
+if ui_show_retracements and barstate.islast and show_htf_markings
+    if not na(htf_s.r50)
+        line.new(bar_index - 20, htf_s.r50, bar_index, htf_s.r50, color=color.gray, style=line.style_dashed, width=1)
+    if not na(htf_s.r618)
+        line.new(bar_index - 20, htf_s.r618, bar_index, htf_s.r618, color=color.orange, style=line.style_dashed, width=1)
+    if not na(htf_s.r786)
+        line.new(bar_index - 20, htf_s.r786, bar_index, htf_s.r786, color=color.red, style=line.style_dashed, width=1)
+
+if ui_show_fvg and barstate.isconfirmed and is_recent
+    if etf_state.fvg_bullish
+        box.new(bar_index - 3, etf_state.fvg_bull_high, bar_index, etf_state.fvg_bull_low, border_color = ui_fvg_bull_color, bgcolor = ui_fvg_bull_color)
+    if etf_state.fvg_bearish
+        box.new(bar_index - 3, etf_state.fvg_bear_high, bar_index, etf_state.fvg_bear_low, border_color = ui_fvg_bear_color, bgcolor = ui_fvg_bear_color)
+
+if ui_show_liq_run_marks and etf_state.liq_run and barstate.isconfirmed
+    label.new(bar_index, etf_state.liq_run_direction == 1 ? low - syminfo.mintick * 10 : high + syminfo.mintick * 10, "◆", color = ui_liq_run_color, textcolor = color.white, style = etf_state.liq_run_direction == 1 ? label.style_label_up : label.style_label_down, size = size.small)
+
+if ui_show_liq_run_marks and htf_s.liq_run and barstate.isconfirmed
+    label.new(bar_index, htf_s.liq_run_direction == 1 ? low * 0.9998 : high * 1.0002, "HTF LIQ ◆ [" + ui_bias_tf + "]", color = color.new(ui_liq_run_color, 20), textcolor = color.white, style = htf_s.liq_run_direction == 1 ? label.style_label_up : label.style_label_down, size = size.normal)
+
+var label live_liq_label = na
+TimeframeState live_s = f_update_live_liq_run(htf_s, high, low)
+
+if ui_show_live_liq_run and barstate.isrealtime
+    if live_s.live_liq_run
+        label.delete(live_liq_label)
+        live_liq_label := label.new(bar_index, live_s.live_liq_run_direction == 1 ? low * 0.9997 : high * 1.0003, "LIVE ◇ [" + ui_bias_tf + "]", color = color.new(color.yellow, 0), textcolor = color.black, style = live_s.live_liq_run_direction == 1 ? label.style_label_up : label.style_label_down, size = size.small)
+    else
+        label.delete(live_liq_label)
+        live_liq_label := na
+
+var bool prev_cof_conf_overlay = false
+bool just_confirmed_cof = false
+if barstate.isconfirmed
+    if etf_state.cof_confirmed and not prev_cof_conf_overlay
+        just_confirmed_cof := true
+    prev_cof_conf_overlay := etf_state.cof_confirmed
+
+if ui_show_cof_arrows and just_confirmed_cof and is_recent
+    if etf_state.cof == ChangeOfFlow.BULLISH
+        int target_bar = na(etf_state.cof_bar_index) ? bar_index - 1 : etf_state.cof_bar_index
+        float target_low = low[bar_index - target_bar]
+        label.new(target_bar, target_low - syminfo.mintick * 15, "▲ CoF", style=label.style_label_up, color=color.new(ui_cof_color, 0), textcolor=color.white, size=size.small)
+    else if etf_state.cof == ChangeOfFlow.BEARISH
+        int target_bar = na(etf_state.cof_bar_index) ? bar_index - 1 : etf_state.cof_bar_index
+        float target_high = high[bar_index - target_bar]
+        label.new(target_bar, target_high + syminfo.mintick * 15, "▼ CoF", style=label.style_label_down, color=color.new(ui_cof_color, 0), textcolor=color.white, size=size.small)
+
+if ui_show_signals and barstate.isconfirmed and is_recent
+    bool pre_entry_ok = f_pre_entry_check(signal, trade_ctx, h4_state, mn1_state, w1_state, d1_state)
+    if pre_entry_ok and signal.direction != 0
+        string sig_label = signal.entry_model + "\n" + signal.trade_context + "\nTP:" + str.tostring(signal.tp_r) + "R"
+        if signal.direction == 1
+            label.new(bar_index, low - syminfo.mintick * 30, sig_label, style = label.style_label_up, color = color.new(ui_bull_color, 20), textcolor = color.white, size = size.normal)
+        else
+            label.new(bar_index, high + syminfo.mintick * 30, sig_label, style = label.style_label_down, color = color.new(ui_bear_color, 20), textcolor = color.white, size = size.normal)
+
+if ui_show_session_labels and barstate.isconfirmed and is_recent
+    if ta.change(time("240")) != 0
+        int h = hour(time, "UTC")
+        string lbl = ""
+        if h == C1_UTC
+            lbl := "C1 5PM"
+        else if h == C2_UTC
+            lbl := "C2 9PM"
+        else if h == C3_UTC
+            lbl := "C3 1AM"
+        else if h == C4_UTC
+            lbl := "C4 5AM"
+        else if h == C5_UTC
+            lbl := "C5 9AM"
+        else if h == C6_UTC
+            lbl := "C6 1PM"
+        if lbl != ""
+            label.new(bar_index, high * 1.0003, lbl, style=label.style_label_down, color=color.new(color.silver, 50), textcolor=color.white, size=size.tiny)
+
+if ui_show_liq_levels and barstate.islast
+    if show_w1_levels and not na(w1_h1)
+        bool draw_high = w1_c1 <= w1_c2
+        bool draw_low  = w1_c1 >= w1_c2
+        if draw_high
+            line.new(bar_index - 100, w1_h1, bar_index + 15, w1_h1, color=color.new(color.red, 30), style=line.style_dotted, width=3, extend=extend.right)
+        if draw_low
+            line.new(bar_index - 100, w1_l1, bar_index + 15, w1_l1, color=color.new(color.green, 30), style=line.style_dotted, width=3, extend=extend.right)
+    if show_d1_levels and not na(d1_h1)
+        bool draw_high = d1_c1 <= d1_c2
+        bool draw_low  = d1_c1 >= d1_c2
+        if draw_high
+            line.new(bar_index - 50, d1_h1, bar_index + 10, d1_h1, color=color.new(color.red, 50), style=line.style_dotted, width=2, extend=extend.right)
+        if draw_low
+            line.new(bar_index - 50, d1_l1, bar_index + 10, d1_l1, color=color.new(color.green, 50), style=line.style_dotted, width=2, extend=extend.right)
+    if show_h4_levels and not na(h4_h1)
+        bool draw_high = h4_c1 <= h4_c2
+        bool draw_low  = h4_c1 >= h4_c2
+        if draw_high
+            line.new(bar_index - 20, h4_h1, bar_index + 5, h4_h1, color=color.new(color.red, 70), style=line.style_dotted, width=1, extend=extend.right)
+        if draw_low
+            line.new(bar_index - 20, h4_l1, bar_index + 5, h4_l1, color=color.new(color.green, 70), style=line.style_dotted, width=1, extend=extend.right)
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 12: TABLES
+// ══════════════════════════════════════════════════════════════
+f_cs_cell_bg(float s) =>
+    s >= 1.0 ? color.new(color.green, 70) : (s <= -0.5 ? color.new(color.red, 70) : color.new(color.gray, 70))
+
+f_cs_table_pos() =>
+    switch ui_cs_table_pos
+        "Top Left"     => position.top_left
+        "Bottom Right" => position.bottom_right
+        "Bottom Left"  => position.bottom_left
+        => position.top_right
+
+var table cs_table = table.new(f_cs_table_pos(), 3, 9, border_width = 1)
+if ui_show_cs_table and barstate.islast
+    // Header row
+    table.cell(cs_table, 0, 0, "Currency", text_color=color.white, bgcolor=#2d2d2d, text_size=size.small)
+    table.cell(cs_table, 1, 0, "D1",       text_color=color.white, bgcolor=#2d2d2d, text_size=size.small)
+    table.cell(cs_table, 2, 0, "H4",       text_color=color.white, bgcolor=#2d2d2d, text_size=size.small)
+    for i = 0 to 7
+        string ccy = array.get(FOREX_CURRENCIES, i)
+        float s_d  = array.get(d1_cs_scores,  i)
+        float s_h4 = array.get(h4_cs_scores,  i)
+        table.cell(cs_table, 0, i+1, ccy,                       text_color=color.white, bgcolor=#1a1a1a, text_size=size.small)
+        table.cell(cs_table, 1, i+1, str.tostring(s_d,  "#.#"), text_color=color.white, bgcolor=f_cs_cell_bg(s_d),  text_size=size.small)
+        table.cell(cs_table, 2, i+1, str.tostring(s_h4, "#.#"), text_color=color.white, bgcolor=f_cs_cell_bg(s_h4), text_size=size.small)
+
+// ══════════════════════════════════════════════════════════════
+// SECTION 13: ALERTS
+// ══════════════════════════════════════════════════════════════
+alertcondition(signal.direction == 1 and barstate.isconfirmed, title = "BUY Signal", message = "{{ticker}} BUY {{interval}} | Model: {{plot_0}} | TP: {{plot_1}}R")
+alertcondition(signal.direction == -1 and barstate.isconfirmed, title = "SELL Signal", message = "{{ticker}} SELL {{interval}} | Model: {{plot_0}} | TP: {{plot_1}}R")
+alertcondition(htf_s.liq_run and barstate.isconfirmed, title = "HTF Liquidity Run (Confirmed)", message = "{{ticker}} HTF LIQ-RUN [{{interval}}] — M1/M2 window open")
+
+bool live_liq_bullish = live_s.live_liq_run and live_s.live_liq_run_direction == 1
+bool live_liq_bearish = live_s.live_liq_run and live_s.live_liq_run_direction == -1
+
+if live_liq_bullish
+    alert(syminfo.ticker + " LIVE LIQ-RUN: Price swept HTF Low!", alert.freq_once_per_bar)
+if live_liq_bearish
+    alert(syminfo.ticker + " LIVE LIQ-RUN: Price swept HTF High!", alert.freq_once_per_bar)
